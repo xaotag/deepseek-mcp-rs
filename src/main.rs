@@ -173,7 +173,17 @@ fn html_to_text(html: &str) -> String {
                 in_tag = true;
             }
             ('<', Some(close), _) => {
-                if rest.get(..close.len()).is_some_and(|s| s.eq_ignore_ascii_case(close)) {
+                // `close` already carries the leading '/' ("/script"); require a
+                // tag-name boundary so "</scripture>" is not taken as "</script".
+                let boundary = rest
+                    .get(close.len()..)
+                    .and_then(|tail| tail.chars().next())
+                    .is_some_and(|c| c == '>' || c.is_whitespace());
+                if boundary
+                    && rest
+                        .get(..close.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(close))
+                {
                     in_skip = None;
                     in_tag = true;
                 }
@@ -347,6 +357,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // "rustls-no-provider" mode does not install one, and the ring backend
     // keeps this binary free of a C toolchain (works on musl).
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // `--keyValue <sk-...>` (or `--keyValue=`/`--key-value`) supplies the key
+    // directly and wins over env/token.yml/fish.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    for (i, arg) in args.iter().enumerate() {
+        let value = if let Some(v) = arg
+            .strip_prefix("--keyValue=")
+            .or_else(|| arg.strip_prefix("--key-value="))
+        {
+            Some(v.to_string())
+        } else if arg == "--keyValue" || arg == "--key-value" {
+            args.get(i + 1).cloned()
+        } else {
+            None
+        };
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            let _ = KEY_CACHE.set(Some(v.trim().to_string()));
+            break;
+        }
+    }
     let service = Deepseek.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
