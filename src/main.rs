@@ -252,8 +252,18 @@ impl Deepseek {
             Ok(data) => {
                 let title = data["title"].as_str().unwrap_or(&p.url);
                 let content = data["content"].as_str().unwrap_or("");
+                // Surface the size so the model can tell real prose from a
+                // JS-only shell without us guessing whether that is a failure.
+                let note = if content.trim().len() < 400 {
+                    format!(
+                        "\n\n[{} chars from DeepSeek; short body — may be a JS-rendered page or paywall]",
+                        content.chars().count()
+                    )
+                } else {
+                    String::new()
+                };
                 Ok(CallToolResult::success(vec![
-                    rmcp::model::ContentBlock::text(format!("# {title}\n\n{content}")),
+                    rmcp::model::ContentBlock::text(format!("# {title}\n\n{content}{note}")),
                 ]))
             }
             Err(e) => {
@@ -300,6 +310,8 @@ impl Deepseek {
         let body: String = body.chars().take(limit).collect();
         let note = if total > limit {
             format!("\n\n[truncated at {limit} of {total} chars]")
+        } else if total < 400 {
+            format!("\n\n[{total} chars; short body — may be a JS-rendered page or paywall]")
         } else {
             String::new()
         };
