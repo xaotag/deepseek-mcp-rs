@@ -1,5 +1,7 @@
 use std::{process::Command, time::Duration};
 
+use std::sync::OnceLock;
+
 use rmcp::{
     ErrorData as McpError, ServerHandler, ServiceExt, handler::server::wrapper::Parameters,
     model::CallToolResult, schemars, tool, tool_handler, tool_router, transport::stdio,
@@ -9,6 +11,8 @@ use serde_json::{Value, json};
 
 const API: &str = "https://api.deepseek.com/v1/tools";
 const UA: &str = "deepseek-mcp/1.0.0 (+https://api-docs.deepseek.com/zh-cn/guides/search)";
+/// Per-process cache, primed by `--keyValue` and filled on first use otherwise.
+static KEY_CACHE: OnceLock<Option<String>> = OnceLock::new();
 // (opening tag body, closing tag body after the '<') — the scanner has already
 // consumed the '<', so both sides exclude it.
 const SKIP_TAGS: [(&str, &str); 4] = [
@@ -48,6 +52,15 @@ struct FetchParams {
 struct Deepseek;
 
 fn api_key() -> Option<String> {
+    if let Some(cached) = KEY_CACHE.get() {
+        return cached.clone();
+    }
+    let key = resolve_key();
+    let _ = KEY_CACHE.set(key.clone());
+    key
+}
+
+fn resolve_key() -> Option<String> {
     if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
         && !key.trim().is_empty()
     {
@@ -330,6 +343,10 @@ impl ServerHandler for Deepseek {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // rustls 0.23 needs a process-wide crypto provider; reqwest's
+    // "rustls-no-provider" mode does not install one, and the ring backend
+    // keeps this binary free of a C toolchain (works on musl).
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let service = Deepseek.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
