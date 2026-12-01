@@ -60,6 +60,27 @@ fn api_key() -> Option<String> {
     key
 }
 
+/// `--keyValue <sk-...>`, `--keyValue=<sk-...>` (and the `--key-value`
+/// spelling) supply the key directly; the first non-blank one wins.
+fn parse_key_arg(args: &[String]) -> Option<String> {
+    for (i, arg) in args.iter().enumerate() {
+        let value = if let Some(v) = arg
+            .strip_prefix("--keyValue=")
+            .or_else(|| arg.strip_prefix("--key-value="))
+        {
+            Some(v.to_string())
+        } else if arg == "--keyValue" || arg == "--key-value" {
+            args.get(i + 1).cloned()
+        } else {
+            None
+        };
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
 fn resolve_key() -> Option<String> {
     if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
         && !key.trim().is_empty()
@@ -206,6 +227,20 @@ fn html_to_text(html: &str) -> String {
         .join("\n")
 }
 
+/// Clamp `body` to `limit` chars and explain why the result was shortened
+/// (truncation) or is suspiciously tiny (JS-only page / paywall).
+fn clip_body(body: &str, total: usize, limit: usize) -> (String, String) {
+    let clipped: String = body.chars().take(limit).collect();
+    let note = if total > limit {
+        format!("\n\n[truncated at {limit} of {total} chars]")
+    } else if total < 400 {
+        format!("\n\n[{total} chars; short body — may be a JS-rendered page or paywall]")
+    } else {
+        String::new()
+    };
+    (clipped, note)
+}
+
 #[tool_router]
 impl Deepseek {
     /// Search the live web with DeepSeek. Returns ranked results with title,
@@ -331,13 +366,7 @@ impl Deepseek {
         let limit = p.max_chars.unwrap_or(200_000);
         let total = body.chars().count();
         let body: String = body.chars().take(limit).collect();
-        let note = if total > limit {
-            format!("\n\n[truncated at {limit} of {total} chars]")
-        } else if total < 400 {
-            format!("\n\n[{total} chars; short body — may be a JS-rendered page or paywall]")
-        } else {
-            String::new()
-        };
+        let (body, note) = clip_body(&body, total, limit);
         Ok(CallToolResult::success(vec![
             rmcp::model::ContentBlock::text(format!("# {}\n\n{body}{note}", p.url)),
         ]))
@@ -357,26 +386,211 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // "rustls-no-provider" mode does not install one, and the ring backend
     // keeps this binary free of a C toolchain (works on musl).
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // `--keyValue <sk-...>` (or `--keyValue=`/`--key-value`) supplies the key
-    // directly and wins over env/token.yml/fish.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    for (i, arg) in args.iter().enumerate() {
-        let value = if let Some(v) = arg
-            .strip_prefix("--keyValue=")
-            .or_else(|| arg.strip_prefix("--key-value="))
-        {
-            Some(v.to_string())
-        } else if arg == "--keyValue" || arg == "--key-value" {
-            args.get(i + 1).cloned()
-        } else {
-            None
-        };
-        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
-            let _ = KEY_CACHE.set(Some(v.trim().to_string()));
-            break;
-        }
+    if let Some(key) = parse_key_arg(&args) {
+        let _ = KEY_CACHE.set(Some(key));
     }
     let service = Deepseek.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- html_to_text ----------
+
+    #[test]
+    fn strips_script_and_keeps_surrounding_text() {
+        let out = html_to_text("<p>before</p><script>var x = 1;</script><p>after</p>");
+        assert!(out.contains("before"), "{out:?}");
+        assert!(out.contains("after"), "{out:?}");
+        assert!(!out.contains("var x"), "{out:?}");
+    }
+
+    #[test]
+    fn scripture_does_not_close_script() {
+        // "</scripture>" starts with "</script" but is not the closing tag.
+        let out = html_to_text("<script><scripture>keep-me</scripture></script><p>after</p>");
+        assert!(!out.contains("keep-me"), "leaked through skip: {out:?}");
+        assert!(out.contains("after"), "{out:?}");
+    }
+
+    #[test]
+    fn closing_script_with_trailing_space_closes() {
+        let out = html_to_text("<script>hidden</script ><p>after</p>");
+        assert!(!out.contains("hidden"), "{out:?}");
+        assert!(out.contains("after"), "{out:?}");
+    }
+
+    #[test]
+    fn closing_with_uppercase_and_whitespace() {
+        let out = html_to_text("<SCRIPT>hidden</SCRIPT\n><p>after</p>");
+        assert!(!out.contains("hidden"), "{out:?}");
+        assert!(out.contains("after"), "{out:?}");
+    }
+
+    #[test]
+    fn strips_style_noscript_svg() {
+        let out = html_to_text(
+            "<p>a</p><style>.x{color:red}</style><noscript>enable js</noscript>\
+             <svg><path d=\"M0\"/></svg><p>b</p>",
+        );
+        assert!(out.contains('a') && out.contains('b'), "{out:?}");
+        assert!(!out.contains("color:red"), "{out:?}");
+        assert!(!out.contains("enable js"), "{out:?}");
+        assert!(!out.contains("M0"), "{out:?}");
+    }
+
+    #[test]
+    fn unclosed_script_swallows_rest() {
+        // Documented current behaviour: an unterminated skip tag eats the tail.
+        let out = html_to_text("<p>before</p><script>hidden<p>after</p>");
+        assert!(out.contains("before"), "{out:?}");
+        assert!(!out.contains("after"), "{out:?}");
+    }
+
+    #[test]
+    fn multibyte_input_does_not_panic() {
+        let out = html_to_text("<p>✅ 中文</p><script>✅✅</script><p>结尾</p>");
+        assert!(out.contains("✅"), "{out:?}");
+        assert!(out.contains("中文"), "{out:?}");
+        assert!(out.contains("结尾"), "{out:?}");
+        assert!(!out.contains("✅✅"), "{out:?}");
+    }
+
+    #[test]
+    fn multibyte_right_after_lt_does_not_panic() {
+        // Byte slicing here used to panic mid-codepoint.
+        let out = html_to_text("<✅中文>text");
+        assert!(out.contains("text"), "{out:?}");
+    }
+
+    #[test]
+    fn multibyte_after_open_tag_without_close_does_not_panic() {
+        // "<scr✅" opens a skip tag whose name is cut short by a multibyte
+        // char; the tag never closes, so everything after it is swallowed.
+        assert_eq!(html_to_text("<scr✅"), "");
+    }
+
+    #[test]
+    fn collapses_whitespace_and_drops_blank_lines() {
+        let out = html_to_text("<p>a   b</p>\n\n\n<p>c   </p>");
+        assert_eq!(out, "a b\nc", "{out:?}");
+    }
+
+    #[test]
+    fn plain_text_passes_through() {
+        let out = html_to_text("just text\nno tags");
+        assert_eq!(out, "just text\nno tags");
+    }
+
+    // ---------- parse_key_arg ----------
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn key_value_space_form() {
+        assert_eq!(
+            parse_key_arg(&args(&["--keyValue", "sk-xxx"])),
+            Some("sk-xxx".into())
+        );
+    }
+
+    #[test]
+    fn key_value_equals_form() {
+        assert_eq!(
+            parse_key_arg(&args(&["--keyValue=sk-xxx"])),
+            Some("sk-xxx".into())
+        );
+    }
+
+    #[test]
+    fn key_dash_value_space_form() {
+        assert_eq!(
+            parse_key_arg(&args(&["--key-value", "sk-xxx"])),
+            Some("sk-xxx".into())
+        );
+    }
+
+    #[test]
+    fn key_dash_value_equals_form() {
+        assert_eq!(
+            parse_key_arg(&args(&["--key-value=sk-xxx"])),
+            Some("sk-xxx".into())
+        );
+    }
+
+    #[test]
+    fn empty_and_blank_values_are_none() {
+        assert_eq!(parse_key_arg(&args(&["--keyValue", ""])), None);
+        assert_eq!(parse_key_arg(&args(&["--keyValue", "   "])), None);
+        assert_eq!(parse_key_arg(&args(&["--keyValue="])), None);
+        assert_eq!(parse_key_arg(&args(&["--key-value=  "])), None);
+    }
+
+    #[test]
+    fn value_is_trimmed() {
+        assert_eq!(
+            parse_key_arg(&args(&["--keyValue", "  sk-xxx  "])),
+            Some("sk-xxx".into())
+        );
+    }
+
+    #[test]
+    fn no_args_is_none() {
+        assert_eq!(parse_key_arg(&[]), None);
+        assert_eq!(parse_key_arg(&args(&["--other", "x"])), None);
+    }
+
+    #[test]
+    fn first_key_wins() {
+        assert_eq!(
+            parse_key_arg(&args(&["--keyValue", "first", "--keyValue", "second"])),
+            Some("first".into())
+        );
+    }
+
+    #[test]
+    fn dangling_flag_at_end_is_none() {
+        assert_eq!(parse_key_arg(&args(&["--keyValue"])), None);
+    }
+
+    // ---------- clip_body ----------
+
+    #[test]
+    fn short_body_gets_hint() {
+        let body = "x".repeat(106);
+        let (out, note) = clip_body(&body, 106, 200_000);
+        assert_eq!(out.chars().count(), 106);
+        assert!(note.contains("short body"), "{note:?}");
+        assert!(note.contains("106 chars"), "{note:?}");
+    }
+
+    #[test]
+    fn long_body_has_no_note() {
+        let body = "x".repeat(500);
+        let (out, note) = clip_body(&body, 500, 200_000);
+        assert_eq!(out.chars().count(), 500);
+        assert!(note.is_empty(), "{note:?}");
+    }
+
+    #[test]
+    fn truncation_note_reports_both_lengths() {
+        let body = "x".repeat(1000);
+        let (out, note) = clip_body(&body, 1000, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert_eq!(note, "\n\n[truncated at 100 of 1000 chars]");
+    }
+
+    #[test]
+    fn truncation_counts_chars_not_bytes() {
+        let body = "中".repeat(1000);
+        let (out, note) = clip_body(&body, 1000, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert!(note.contains("of 1000 chars"), "{note:?}");
+    }
 }
