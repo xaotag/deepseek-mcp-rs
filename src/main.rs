@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 
 const API: &str = "https://api.deepseek.com/v1/tools";
 const UA: &str = "deepseek-mcp/1.0.0 (+https://api-docs.deepseek.com/zh-cn/guides/search)";
+// (opening tag body, closing tag body after the '<') — the scanner has already
+// consumed the '<', so both sides exclude it.
 const SKIP_TAGS: [(&str, &str); 4] = [
-    ("script", "</script"),
-    ("style", "</style"),
-    ("noscript", "</noscript"),
-    ("svg", "</svg"),
+    ("script", "/script"),
+    ("style", "/style"),
+    ("noscript", "/noscript"),
+    ("svg", "/svg"),
 ];
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -149,7 +151,8 @@ fn html_to_text(html: &str) -> String {
         match (c, in_skip, in_tag) {
             ('<', None, _) => {
                 for (open, close) in SKIP_TAGS {
-                    if rest.len() >= open.len() && rest[..open.len()].eq_ignore_ascii_case(open) {
+                    // byte slicing would panic mid-codepoint; get() returns None instead
+                    if rest.get(..open.len()).is_some_and(|s| s.eq_ignore_ascii_case(open)) {
                         in_skip = Some(close);
                         break;
                     }
@@ -157,9 +160,9 @@ fn html_to_text(html: &str) -> String {
                 in_tag = true;
             }
             ('<', Some(close), _) => {
-                let tail = &rest[..rest.len().min(close.len())];
-                if tail.eq_ignore_ascii_case(close) {
+                if rest.get(..close.len()).is_some_and(|s| s.eq_ignore_ascii_case(close)) {
                     in_skip = None;
+                    in_tag = true;
                 }
             }
             ('>', _, _) => in_tag = false,
@@ -279,9 +282,14 @@ impl Deepseek {
         &self,
         Parameters(p): Parameters<FetchParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (_, text) = http_get(&p.url)
-            .await
-            .map_err(|e| McpError::internal_error(e, None))?;
+        let text = match http_get(&p.url).await {
+            Ok((_, text)) => text,
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![
+                    rmcp::model::ContentBlock::text(format!("# {}\n\n{e}", p.url)),
+                ]));
+            }
+        };
         let body = if p.text_only.unwrap_or(true) && text.trim_start().starts_with('<') {
             html_to_text(&text)
         } else {
